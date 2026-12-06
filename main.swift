@@ -91,6 +91,7 @@ final class AppState: ObservableObject {
     @Published var requests: [ReqEvent] = []
     @Published var logEntries: [LogEntry] = []
     @Published var loadingModels: Set<String> = []   // модели в процессе загрузки
+    @Published var serverBusy = false                // идёт запуск или остановка сервера
 
     // Активная генерация
     @Published var generating = false
@@ -125,6 +126,25 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.tick() }
         }
         startShotModeIfNeeded()
+        headlessActionIfNeeded()
+    }
+
+    // OllamaBar --stop | --start — выполнить действие с сервером и выйти.
+    // Пригодилось для проверки остановки без кликов по интерфейсу и годится
+    // в скриптах.
+    private func headlessActionIfNeeded() {
+        let args = CommandLine.arguments
+        if args.contains("--stop") {
+            stopServer { stopped in
+                print(stopped ? "OllamaBar: сервер остановлен" : "OllamaBar: сервер не остановился")
+                exit(stopped ? 0 : 1)
+            }
+        } else if args.contains("--start") {
+            startServer { up in
+                print(up ? "OllamaBar: сервер запущен" : "OllamaBar: сервер не поднялся")
+                exit(up ? 0 : 1)
+            }
+        }
     }
 
     // MARK: Съёмка кадров интерфейса для документации
@@ -246,18 +266,131 @@ final class AppState: ObservableObject {
         }.resume()
     }
 
-    // MARK: Действия
+    // MARK: Действия с сервером
+    //
+    // Специально без AppleScript: `osascript -e 'quit app "Ollama"'` требует
+    // разрешения «Автоматизация» (TCC), которого у приложения с ad-hoc подписью
+    // нет, а отказ TCC возвращает молча — кнопка «не работает» без единой ошибки.
+    // Здесь только пути, которым TCC не нужен: запуск через LaunchServices,
+    // остановка штатным quit с страховочной лесенкой сигналов.
 
-    func startServer() {
-        Task.detached { AppState.shell("/usr/bin/open", ["-a", "Ollama"]) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            self?.refreshStatus(); self?.refresh()
+    func startServer(completion: ((Bool) -> Void)? = nil) {
+        serverBusy = true
+        Task { @MainActor in
+            if let url = AppState.ollamaAppURL() {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = false
+                do {
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+                } catch {
+                    FileHandle.standardError.write("OllamaBar: запуск Ollama не удался: \(error)\n".data(using: .utf8)!)
+                }
+            } else if let cli = AppState.ollamaCLI() {
+                spawnServe(cli)     // GUI-приложения нет — поднимаем CLI-сервер
+            }
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if await AppState.serverAnswers() { break }
+            }
+            // Ответ берём своим прогоном, а не из serverUp: refreshStatus асинхронный
+            // и к этому моменту ещё не успевает обновить состояние
+            let up = await AppState.serverAnswers()
+            refreshStatus()
+            serverBusy = false
+            completion?(up)
         }
     }
 
-    func stopServer() {
-        Task.detached { AppState.shell("/usr/bin/osascript", ["-e", "quit app \"Ollama\""]) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.refreshStatus() }
+    func stopServer(completion: ((Bool) -> Void)? = nil) {
+        serverBusy = true
+        Task { @MainActor in
+            let app = AppState.runningOllamaApp()
+            app?.terminate()        // штатное завершение GUI-приложения
+            // Лесенка: дать долюсекунды, потом SIGTERM, потом SIGKILL — и по
+            // приложению, и по `ollama serve`: при запуске из терминала это
+            // отдельный процесс, у него своего quit-обработчика может не быть.
+            var signal: Int32 = SIGTERM
+            var stillUp = true
+            for attempt in 0..<6 {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                stillUp = await AppState.serverAnswers()
+                if !stillUp { break }
+                if let app, kill(app.processIdentifier, 0) == 0 { kill(app.processIdentifier, signal) }
+                if let serveChild, serveChild.isRunning { serveChild.terminate() }
+                for pid in AppState.servePIDs() { kill(pid, signal) }
+                if attempt >= 2 { signal = SIGKILL }
+            }
+            refreshStatus()
+            serverBusy = false
+            completion?(!stillUp)
+        }
+    }
+
+    private var serveChild: Process?
+
+    // CLI-сервер, запущенный нами: логи в отдельный файл, чтобы не порвать
+    // GUI-лог, который читает интерфейс
+    private func spawnServe(_ path: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = ["serve"]
+        let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(".ollama/logs/ollamabar-serve.log")
+        if !FileManager.default.fileExists(atPath: logPath) {
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+        }
+        if let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
+            p.standardOutput = fh
+            p.standardError = fh
+        } else {
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+        }
+        do {
+            try p.run()
+            serveChild = p
+        } catch {
+            FileHandle.standardError.write("OllamaBar: не удалось запустить \(path): \(error)\n".data(using: .utf8)!)
+        }
+    }
+
+    // Отвечает ли сервер. Отсутствие ответа — это и есть ответ «сервер не работает».
+    nonisolated private static func serverAnswers() async -> Bool {
+        var req = URLRequest(url: baseURL.appendingPathComponent("api/version"), timeoutInterval: 2)
+        req.httpMethod = "GET"
+        do {
+            let (_, response) = try await URLSession.shared.data(for: req)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated static let ollamaBundleID = "com.electron.ollama"
+
+    nonisolated private static func runningOllamaApp() -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == ollamaBundleID }
+    }
+
+    nonisolated private static func ollamaAppURL() -> URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: ollamaBundleID)
+    }
+
+    nonisolated private static func ollamaCLI() -> String? {
+        ["/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/usr/bin/ollama"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    nonisolated private static func servePIDs() -> [pid_t] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "ollama serve"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        do { try p.run() } catch { return [] }
+        p.waitUntilExit()
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return text.split(separator: "\n").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
     }
 
     func loadModel(_ name: String) {
@@ -280,7 +413,9 @@ final class AppState: ObservableObject {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
-        try? p.run()
+        do { try p.run() } catch {
+            FileHandle.standardError.write("OllamaBar: \(path) не стартовал: \(error)\n".data(using: .utf8)!)
+        }
     }
 
     // MARK: Опрос
@@ -530,7 +665,13 @@ struct DashboardView: View {
                 }
             }
             Spacer()
-            if state.serverUp {
+            if state.serverBusy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(state.serverUp ? "Останавливается…" : "Запускается…")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if state.serverUp {
                 Button("Остановить", role: .destructive) { state.stopServer() }
             } else {
                 Button("Запустить сервер") { state.startServer() }
